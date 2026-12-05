@@ -88,31 +88,55 @@ function sc(avg, obj) {
   if(avg>=obj-2) return "#FBBF24";
   return "#F87171";
 }
+// ======== Objectifs = POINTS AU-DESSUS DE LA MOYENNE DE CLASSE (et non une note sur 20) ========
+// Un objectif de +2 veut dire : "être en moyenne 2 points au-dessus de la classe". Il suit la difficulté des DS.
+const OBJ_MAX = 8;           // |objectif| plus grand = ancienne valeur "note sur 20" (ex 14) → ignorée
+const DEFAULT_TARGET_GAP = 2;
+function validObj(v) { return typeof v==="number" && !isNaN(v) && Math.abs(v)<=OBJ_MAX; }
+function objOrNull(v) { const n = v==null ? null : Number(v); return (n!==null && validObj(n)) ? n : null; }
+// couleur selon l'écart à la classe par rapport à l'objectif
+function scGap(gap, obj) {
+  if (gap==null) return "#7C6DFA";
+  if (obj==null) return "#7C6DFA";
+  if (gap>=obj) return "#34D399";
+  if (gap>=obj-1) return "#FBBF24";
+  return "#F87171";
+}
+// moyenne de classe d'une matière (moyenne des moyennes de classe, pondérée par le coef des notes concernées)
+function subjectClassAvg(grades) {
+  const g = (grades||[]).filter(x=>x.classAvg!=null);
+  if (!g.length) return null;
+  return g.reduce((s,x)=>s+x.classAvg*x.w,0) / g.reduce((s,x)=>s+x.w,0);
+}
 function buildLossRanking(subjects) {
   return subjects
     .map(s => {
-      const a = calcAvg(s.grades);
-      if (a===null || s.obj===null || s.obj===undefined) return null;
-      const deficit = s.obj - a;
+      const r = subjectClassGap(s.grades);
+      if (!r || s.obj===null || s.obj===undefined) return null;
+      const deficit = s.obj - r.gap;
       if (deficit <= 0) return null;
-      return { id:s.id, name:s.name, color:s.color, avg:a, obj:s.obj, coef:s.coef, deficit, weighted: deficit*s.coef };
+      return { id:s.id, name:s.name, color:s.color, gap:r.gap, obj:s.obj, coef:s.coef, deficit, weighted: deficit*s.coef };
     })
     .filter(Boolean)
     .sort((x,y)=>y.weighted-x.weighted);
 }
-function simAvgWithObj(subjects, subId, objVal) {
+// écart général à la classe si CETTE matière atteignait son objectif (les autres restent comme elles sont)
+function simGapWithObj(subjects, subId, objVal) {
   let tot=0,w=0;
   subjects.forEach(s=>{
-    let a = calcAvg(s.grades);
-    if(s.id===subId) a = objVal;
-    if(a!==null){tot+=a*s.coef;w+=s.coef;}
+    const r = subjectClassGap(s.grades);
+    let g = r ? r.gap : null;
+    if (s.id===subId) g = objVal;
+    if (g!==null) { tot+=g*s.coef; w+=s.coef; }
   });
-  return w?tot/w:null;
+  return w ? tot/w : null;
 }
-function gradeNeeded(grades, obj, noteWeight) {
-  const curTot = grades.reduce((s,g)=>s+g.v*g.w,0);
-  const curW = grades.reduce((s,g)=>s+g.w,0);
-  return (obj*(curW+noteWeight)-curTot)/noteWeight;
+// Note à avoir à un prochain DS (coef noteWeight, moyenne de classe testClass) pour que l'écart de la matière atteigne obj
+function gradeNeededGap(grades, obj, noteWeight, testClass) {
+  const g = (grades||[]).filter(x=>x.classAvg!=null);
+  const W = g.reduce((s,x)=>s+x.w,0);
+  const D = g.reduce((s,x)=>s+(x.v-x.classAvg)*x.w,0);
+  return testClass + (obj*(W+noteWeight) - D)/noteWeight;
 }
 
 // ======== Dates (tout en heure LOCALE, jamais en UTC) ========
@@ -144,14 +168,22 @@ function inp(extra={}) {
   return { background:S.bg,border:`1px solid ${S.border}`,color:S.text,borderRadius:8,padding:"8px 10px",fontFamily:"'DM Mono',monospace",fontSize:13,outline:"none",...extra };
 }
 
+// Courbe de la fiche matière : MOYENNES CUMULÉES. Chaque point = la moyenne après cette note.
+// moi = ta moyenne ; classe = moyenne des moyennes de classe ; meilleure = moyenne des meilleures notes.
 function buildSubjectCompareData(grades) {
   const sorted = [...(grades||[])].sort((a,b)=>(a.date||"").localeCompare(b.date||""));
-  return sorted.map((g,i)=>({
-    label: g.label || `Note ${i+1}`,
-    moi: g.v,
-    classe: g.classAvg ?? null,
-    meilleure: g.maxGrade ?? null,
-  }));
+  let tv=0,tw=0, cv=0,cw=0, mv=0,mw=0;
+  return sorted.map((g,i)=>{
+    tv+=g.v*g.w; tw+=g.w;
+    if (g.classAvg!=null) { cv+=g.classAvg*g.w; cw+=g.w; }
+    if (g.maxGrade!=null) { mv+=g.maxGrade*g.w; mw+=g.w; }
+    return {
+      label: g.label || `Note ${i+1}`,
+      moi: parseFloat((tv/tw).toFixed(2)),
+      classe: cw ? parseFloat((cv/cw).toFixed(2)) : null,
+      meilleure: mw ? parseFloat((mv/mw).toFixed(2)) : null,
+    };
+  });
 }
 
 // Un point par période (jour / mois / trimestre) = la moyenne à la FIN de la période.
@@ -283,7 +315,7 @@ function computeBadges(subjects, target) {
   const subjAvgs = subjects.map(s=>calcAvg(s.grades)).filter(a=>a!==null);
   const minAvg = subjAvgs.length>=3 ? Math.min(...subjAvgs) : 0;
   const at16 = subjects.filter(s=>(s.grades||[]).some(g=>g.v>=16)).length;
-  const atObj = subjects.filter(s=>{ const a=calcAvg(s.grades); return a!==null && s.obj!=null && a>=s.obj; }).length;
+  const atObj = subjects.filter(s=>{ const r=subjectClassGap(s.grades); return r!==null && s.obj!=null && r.gap>=s.obj; }).length;
 
   const defs = [
     {id:"collection", emoji:"📚", name:"Collectionneur", flavor:"Les notes, ça s'accumule.", value:all.length, tiers:[5,20,50],
@@ -300,8 +332,8 @@ function computeBadges(subjects, target) {
       goal:t=>`Écart moyen à la classe d'au moins ${fmtGap(t)} pt`},
     {id:"altitude", emoji:"🏔️", name:"Altitude", flavor:"L'air est pur là-haut.", value:avg??0, tiers:[12,14,16], fmt:v=>v.toFixed(1),
       goal:t=>`Moyenne générale d'au moins ${t}`},
-    {id:"cap", emoji:"🏆", name:"Cap tenu", flavor:"Promis, juré, fait.", value:avg??0, tiers:[target], fmt:v=>v.toFixed(1),
-      goal:t=>`Atteins ton objectif général (${fmtV(t)}/20)`},
+    {id:"cap", emoji:"🏆", name:"Cap tenu", flavor:"Promis, juré, fait.", value:gGap??-99, tiers:[target], fmt:v=>v<=-90?"—":fmtGap(v),
+      goal:t=>`Atteins ton objectif général (${fmtGap(t)} pt vs la classe)`},
     {id:"mission", emoji:"🏁", name:"Mission accomplie", flavor:"Objectif coché, matière après matière.", value:atObj, tiers:[1,3,5],
       goal:t=>`${t} matière${t>1?"s":""} à leur objectif`},
     {id:"touche", emoji:"🧬", name:"Touche-à-tout", flavor:"Fort partout, ou presque.", value:at16, tiers:[2,4,6],
@@ -322,7 +354,7 @@ function computeBadges(subjects, target) {
     for (let i=0;i<level;i++) xp += pts[i];
     unlockedTiers += level;
     totalTiers += d.tiers.length;
-    const progress = next===null ? 1 : Math.max(0, Math.min(1, d.value/next));
+    const progress = next===null ? 1 : next<=0 ? (d.value>=next?1:0) : Math.max(0, Math.min(1, d.value/next));
     return { ...d, fmt: d.fmt || fmtV, level, next, progress, colors: d.tiers.length===1 ? [TIER_COLORS[2]] : TIER_COLORS };
   });
 
@@ -393,10 +425,10 @@ function currentTrimester(archived, today) {
 function levelIndexFor(xp) { let i = 0; LEVELS.forEach((l,k)=>{ if (xp>=l.xp) i=k; }); return i; }
 // Résumé léger d'un trimestre (ce qui reste chargé en permanence)
 function buildTrimSummary(subjects, target, season, xpTotal) {
-  const rows = subjects.map(s=>({ id:s.id, name:s.name, color:s.color, coef:s.coef, obj:s.obj ?? null, avg:calcAvg(s.grades), n:(s.grades||[]).length }));
+  const rows = subjects.map(s=>({ id:s.id, name:s.name, color:s.color, coef:s.coef, obj:s.obj ?? null, avg:calcAvg(s.grades), gap:(subjectClassGap(s.grades)||{}).gap ?? null, n:(s.grades||[]).length }));
   const lv = LEVELS[levelIndexFor(xpTotal)];
   return {
-    avg: genAvg(subjects), target, nGrades: rows.reduce((n,r)=>n+r.n,0), classGap: globalClassGap(subjects),
+    avg: genAvg(subjects), target, objMode:"gap", nGrades: rows.reduce((n,r)=>n+r.n,0), classGap: globalClassGap(subjects),
     xp: season.xp, xpTotal, level: lv.title, levelEmoji: lv.emoji, subjects: rows,
   };
 }
@@ -405,8 +437,8 @@ export default function App() {
   const [subjects, setSubjects] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
-  const [target, setTarget] = useState(15);
-  const [targetDraft, setTargetDraft] = useState("15"); // ce qui est tapé dans le champ (peut être vide un instant)
+  const [target, setTarget] = useState(DEFAULT_TARGET_GAP); // objectif général = points au-dessus de la classe
+  const [targetDraft, setTargetDraft] = useState(String(DEFAULT_TARGET_GAP)); // ce qui est tapé dans le champ (peut être vide un instant)
 
   // ---- Écritures Supabase "différées" (debounce) : évite 1 requête par lettre tapée ----
   const pendingSub = useRef({});      // { [id]: {id, patch, timer} }
@@ -447,7 +479,7 @@ export default function App() {
   function onTargetChange(value) {
     setTargetDraft(value);
     const v = parseFloat(value);
-    if (isNaN(v) || v <= 0 || v > 20) return; // champ vide ou invalide : on attend, on ne touche à rien
+    if (isNaN(v) || !validObj(v)) return; // champ vide ou invalide : on attend, on ne touche à rien
     setTarget(v);
     const p = pendingTarget.current;
     p.value = v;
@@ -463,6 +495,7 @@ export default function App() {
   const [newSubName, setNewSubName] = useState("");
   const [newSubCoef, setNewSubCoef] = useState("1");
   const [simCoef, setSimCoef] = useState({});
+  const [simClass, setSimClass] = useState({}); // moyenne de classe attendue au prochain DS (simulation du Plan)
   const [granularity, setGranularity] = useState("mois");
   const [evoSubject, setEvoSubject] = useState("global");
   const [tasks, setTasks] = useState([]);
@@ -518,7 +551,17 @@ export default function App() {
     let failed = false;
     try {
       const { data: subjectsData, error: e1 } = await supabase.from('subjects').select('*').order('id');
-      if (e1) { console.error('subjects:', e1); failed = true; } else setSubjects(subjectsData || []);
+      if (e1) { console.error('subjects:', e1); failed = true; }
+      else {
+        // anciens objectifs = "notes sur 20" (ex : 14) : ils n'ont plus de sens en "points au-dessus de la classe" → on les efface
+        let subs = subjectsData || [];
+        const old = subs.filter(s => s.obj!=null && !validObj(Number(s.obj)));
+        if (old.length) {
+          subs = subs.map(s => old.includes(s) ? {...s, obj:null} : s);
+          await Promise.all(old.map(s => supabase.from('subjects').update({obj:null}).eq('id', s.id)));
+        }
+        setSubjects(subs.map(s => s.obj!=null ? {...s, obj:Number(s.obj)} : s));
+      }
 
       const { data: tasksData, error: e2 } = await supabase.from('tasks').select('*').order('id');
       if (e2) { console.error('tasks:', e2); failed = true; } else setTasks(tasksData || []);
@@ -537,7 +580,11 @@ export default function App() {
       const { data: settingsData, error: e5 } = await supabase.from('settings').select('*').eq('id', 1).single();
       if (e5) { console.error('settings:', e5); failed = true; }
       else if (settingsData) {
-        const t = settingsData.target ?? 15;
+        let t = settingsData.target==null ? NaN : Number(settingsData.target);
+        if (!validObj(t)) { // ancien objectif général "15/20" → remplacé par le défaut
+          t = DEFAULT_TARGET_GAP;
+          supabase.from('settings').upsert({id:1, target:t}).then(({error}) => { if (error) console.error('migrateTarget:', error); });
+        }
         setTarget(t);
         setTargetDraft(String(t));
       }
@@ -555,8 +602,12 @@ export default function App() {
   useEffect(() => { fetchAll(); }, []);
 
   const avg = genAvg(subjects);
-  const avgColor = avg===null?S.muted:avg>=target?"#34D399":avg>=target-1?"#FBBF24":"#F87171";
-  const pct = avg!==null?Math.min(100,(avg/target)*100):0;
+  // objectif général = écart à la classe (points au-dessus de la moyenne de classe)
+  const gGapNow = globalClassGap(subjects);
+  const avgColor = avg===null ? S.muted : scGap(gGapNow, target);
+  const GAP_FLOOR = -3; // en dessous, la barre est vide
+  const pct = gGapNow===null ? 0 : target<=GAP_FLOOR ? (gGapNow>=target?100:0)
+    : Math.max(0, Math.min(100, ((gGapNow-GAP_FLOOR)/(target-GAP_FLOOR))*100));
   const selected = subjects.find(s=>s.id===selectedId);
 
   // ---- Matières / notes ----
@@ -651,6 +702,7 @@ export default function App() {
 
   function setObj(id, val) {
     const v = val === "" ? null : parseFloat(val);
+    if (v !== null && !isNaN(v) && !validObj(v)) return; // hors plage : on ignore
     updSub(id, {obj: isNaN(v) ? null : v});
   }
 
@@ -890,13 +942,13 @@ export default function App() {
     }
     const snap = data.snapshot.subjects;
     const results = await Promise.all(snap.map(s =>
-      supabase.from('subjects').update({ grades: s.grades || [], obj: s.obj ?? null }).eq('id', s.id)));
+      supabase.from('subjects').update({ grades: s.grades || [], obj: objOrNull(s.obj) }).eq('id', s.id)));
     if (results.some(r => r.error)) {
       console.error('undoClose restore:', results.find(r => r.error).error);
       setTrimMsg("⚠️ Restauration incomplète (voir la console). L'archive est conservée.");
       return;
     }
-    setSubjects(p => p.map(s => { const o = snap.find(x => x.id === s.id); return o ? { ...s, grades:o.grades||[], obj:o.obj ?? null } : s; }));
+    setSubjects(p => p.map(s => { const o = snap.find(x => x.id === s.id); return o ? { ...s, grades:o.grades||[], obj:objOrNull(o.obj) } : s; }));
     // si une matière a été supprimée depuis, on garde l'archive pour ne pas perdre ses notes
     const missing = snap.filter(s => !subjects.some(x => x.id === s.id));
     if (missing.length === 0) {
@@ -1017,21 +1069,21 @@ export default function App() {
         </div>
         <div style={{display:"flex",alignItems:"center",justifyContent:"center",gap:10,marginTop:14}}>
           <span style={{fontSize:12,color:S.muted,fontFamily:"Syne,sans-serif",letterSpacing:2}}>OBJECTIF</span>
-          <input type="number" min="0" max="20" step="0.5" value={targetDraft}
+          <input type="number" min={-OBJ_MAX} max={OBJ_MAX} step="0.5" value={targetDraft}
             onChange={e=>onTargetChange(e.target.value)}
             onBlur={()=>setTargetDraft(String(target))}
             style={{...inp(),width:64,fontSize:18,textAlign:"center",fontFamily:"Syne,sans-serif",fontWeight:700,padding:"6px 10px",background:S.surface2}} />
-          <span style={{fontSize:14,color:S.muted}}>/20</span>
+          <span style={{fontSize:12,color:S.muted,textAlign:"left",lineHeight:1.3}}>pts au-dessus<br/>de la classe</span>
         </div>
         <div style={{margin:"14px auto 0",maxWidth:320}}>
           <div style={{background:S.surface2,borderRadius:4,height:5,overflow:"hidden"}}>
             <div style={{height:"100%",borderRadius:4,width:`${pct}%`,background:`linear-gradient(90deg,${avgColor}70,${avgColor})`,transition:"width 0.7s cubic-bezier(.4,0,.2,1)"}} />
           </div>
           <div style={{display:"flex",justifyContent:"space-between",marginTop:5,fontSize:11,color:S.muted}}>
-            <span style={{color:avg>=target?"#34D399":S.muted}}>
-              {avg===null?"":avg>=target?"✅ Objectif atteint !":`${(target-avg).toFixed(2)} pts manquants`}
+            <span style={{color:gGapNow!==null&&gGapNow>=target?"#34D399":S.muted,textAlign:"left"}}>
+              {gGapNow===null?"Renseigne la moyenne de classe sur tes notes":gGapNow>=target?"✅ Objectif atteint !":`${(target-gGapNow).toFixed(1)} pt${target-gGapNow>=2?"s":""} manquant${target-gGapNow>=2?"s":""}`}
             </span>
-            <span>{avg!==null?Math.round(pct)+"%":""}</span>
+            <span>{gGapNow!==null?`${fmtGap(gGapNow)} vs classe`:""}</span>
           </div>
         </div>
       </div>
@@ -1105,7 +1157,7 @@ export default function App() {
                   <div style={{fontSize:10,color:S.muted,letterSpacing:3,marginBottom:10,fontFamily:"Syne,sans-serif"}}>OÙ TU PERDS LE PLUS DE POINTS</div>
                   {ranking.length===0?(
                     <div style={{fontSize:12,color:S.muted,fontStyle:"italic"}}>
-                      Aucune matière sous son objectif — soit t'es au-dessus partout 🎉, soit aucun objectif n'est encore fixé (onglet Plan).
+                      Aucune matière sous son objectif — soit t'es au-dessus partout 🎉, soit aucun objectif (ou aucune moyenne de classe) n'est encore renseigné (onglet Plan).
                     </div>
                   ):(
                     ranking.slice(0,5).map((r,i)=>(
@@ -1115,7 +1167,7 @@ export default function App() {
                           <span style={{fontFamily:"Syne,sans-serif",fontWeight:800,fontSize:13,color:S.muted,width:16,flexShrink:0}}>#{i+1}</span>
                           <div style={{minWidth:0}}>
                             <div style={{fontSize:13,fontWeight:600,fontFamily:"Syne,sans-serif",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r.name}</div>
-                            <div style={{fontSize:10,color:S.muted}}>{r.avg.toFixed(2)}/20 · objectif {r.obj} · coef {r.coef}</div>
+                            <div style={{fontSize:10,color:S.muted}}>{fmtGap(r.gap)} vs classe · objectif {fmtGap(r.obj)} · coef {r.coef}</div>
                           </div>
                         </div>
                         <div style={{textAlign:"right",flexShrink:0,marginLeft:8}}>
@@ -1188,8 +1240,9 @@ export default function App() {
             )}
             {subjects.map(s=>{
               const a=calcAvg(s.grades);
-              const color=sc(a,s.obj);
-              const icon=a===null?"":(s.obj===null||s.obj===undefined)?"":a>=s.obj?"✅":a>=s.obj-2?"⚠️":"🔴";
+              const sg0=subjectClassGap(s.grades);
+              const color=a===null?S.muted:scGap(sg0?sg0.gap:null,s.obj);
+              const icon=!sg0||s.obj==null?"":sg0.gap>=s.obj?"✅":sg0.gap>=s.obj-1?"⚠️":"🔴";
               return (
                 <div key={s.id} onClick={()=>{setSelectedId(s.id);setTab("subjects");}}
                   style={{background:S.surface,borderRadius:14,padding:14,marginBottom:10,border:`1px solid ${s.color}18`,cursor:"pointer",transition:"border-color 0.2s"}}>
@@ -1208,9 +1261,9 @@ export default function App() {
                   <div style={{display:"flex",justifyContent:"space-between",marginTop:6,fontSize:10,color:S.muted}}>
                     <span>
                       {(s.grades||[]).length} note{(s.grades||[]).length!==1?"s":""}
-                      {(()=>{ const sg=subjectClassGap(s.grades); return sg?<span style={{color:gapColor(sg.gap),marginLeft:8}}>{fmtGap(sg.gap)} vs classe</span>:null; })()}
+                      {(()=>{ const sg=subjectClassGap(s.grades); return sg?<span style={{color:gapColor(sg.gap),marginLeft:8}}>{fmtGap(sg.gap)} vs classe (moy. {subjectClassAvg(s.grades).toFixed(1)})</span>:null; })()}
                     </span>
-                    <span>{(s.obj!==null&&s.obj!==undefined)?`Objectif ${s.obj}/20 ${icon}`:"Pas d'objectif fixé"}</span>
+                    <span>{(s.obj!==null&&s.obj!==undefined)?`Objectif ${fmtGap(s.obj)} vs classe ${icon}`:"Pas d'objectif fixé"}</span>
                   </div>
                 </div>
               );
@@ -1652,9 +1705,9 @@ export default function App() {
                     {selected.grades.some(g=>g.classAvg!=null||g.maxGrade!=null)?(
                       <div style={{background:S.surface2,borderRadius:12,padding:12}}>
                         <div style={{display:"flex",gap:14,marginBottom:8,fontSize:10,color:S.muted,flexWrap:"wrap"}}>
-                          <span style={{display:"flex",alignItems:"center",gap:4}}><span style={{width:8,height:8,borderRadius:4,background:selected.color,display:"inline-block"}}/>Moi</span>
+                          <span style={{display:"flex",alignItems:"center",gap:4}}><span style={{width:8,height:8,borderRadius:4,background:selected.color,display:"inline-block"}}/>Ma moyenne</span>
                           <span style={{display:"flex",alignItems:"center",gap:4}}><span style={{width:8,height:8,borderRadius:4,background:"#FBBF24",display:"inline-block"}}/>Moyenne classe</span>
-                          <span style={{display:"flex",alignItems:"center",gap:4}}><span style={{width:8,height:8,borderRadius:4,background:"#34D399",display:"inline-block"}}/>Meilleure note</span>
+                          <span style={{display:"flex",alignItems:"center",gap:4}}><span style={{width:8,height:8,borderRadius:4,background:"#34D399",display:"inline-block"}}/>Moy. des meilleures notes</span>
                         </div>
                         <ResponsiveContainer width="100%" height={200}>
                           <LineChart data={buildSubjectCompareData(selected.grades)} margin={{top:5,right:10,left:-20,bottom:0}}>
@@ -1662,11 +1715,14 @@ export default function App() {
                             <XAxis dataKey="label" tick={{fill:S.muted,fontSize:9}} />
                             <YAxis domain={[0,20]} tick={{fill:S.muted,fontSize:10}} />
                             <Tooltip contentStyle={{background:S.bg,border:`1px solid ${S.border}`,borderRadius:8,fontSize:12}} labelStyle={{color:S.text}} />
-                            <Line type="monotone" dataKey="moi" name="Moi" stroke={selected.color} strokeWidth={2.5} dot={{r:3}} connectNulls />
+                            <Line type="monotone" dataKey="moi" name="Ma moyenne" stroke={selected.color} strokeWidth={2.5} dot={{r:3}} connectNulls />
                             <Line type="monotone" dataKey="classe" name="Moyenne classe" stroke="#FBBF24" strokeWidth={2} dot={{r:3}} connectNulls />
-                            <Line type="monotone" dataKey="meilleure" name="Meilleure note" stroke="#34D399" strokeWidth={2} dot={{r:3}} connectNulls />
+                            <Line type="monotone" dataKey="meilleure" name="Moy. des meilleures notes" stroke="#34D399" strokeWidth={2} dot={{r:3}} connectNulls />
                           </LineChart>
                         </ResponsiveContainer>
+                        <div style={{fontSize:10,color:S.muted,marginTop:6,lineHeight:1.5,textAlign:"left"}}>
+                          Moyennes cumulées : chaque point = la moyenne après cette note (pondérée par les coefs).
+                        </div>
                       </div>
                     ):(
                       <div style={{fontSize:11,color:S.muted,fontStyle:"italic"}}>Renseigne la moyenne de classe et/ou la meilleure note sur au moins une évaluation pour voir le graphique de comparaison.</div>
@@ -1691,40 +1747,64 @@ export default function App() {
         {tab==="plan"&&(
           <div>
             <div style={{fontSize:10,color:S.muted,letterSpacing:3,marginBottom:4,fontFamily:"Syne,sans-serif"}}>OBJECTIFS PAR MATIÈRE</div>
-            <div style={{fontSize:11,color:S.muted,marginBottom:16,lineHeight:1.6}}>
-              Saisis un objectif pour simuler l'impact sur ta moyenne générale et voir les notes nécessaires.
+            <div style={{fontSize:11,color:S.muted,marginBottom:16,lineHeight:1.6,textAlign:"left"}}>
+              Un objectif = un nombre de points <b>au-dessus de la moyenne de classe</b> (ex : +2). Il suit la difficulté des DS : un 14 dans une classe à 9 vaut plus qu'un 14 dans une classe à 13. Renseigne la moyenne de classe sur tes notes (onglet Matières) pour que ça marche.
+            </div>
+
+            <div style={{background:S.surface,borderRadius:14,padding:14,marginBottom:12,border:`1px solid ${S.accent}40`}}>
+              <div style={{fontSize:10,color:S.muted,letterSpacing:3,fontFamily:"Syne,sans-serif",textAlign:"left"}}>OBJECTIF GÉNÉRAL</div>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",marginTop:6,gap:8}}>
+                <span style={{fontSize:12,color:S.muted,textAlign:"left"}}>
+                  <b style={{fontFamily:"Syne,sans-serif",fontSize:18,color:S.text}}>{fmtGap(target)}</b> pts vs classe <span style={{fontSize:10}}>(modifiable en haut de page)</span>
+                </span>
+                <span style={{fontFamily:"Syne,sans-serif",fontWeight:800,fontSize:16,color:scGap(gGapNow,target),flexShrink:0}}>
+                  {gGapNow!==null?fmtGap(gGapNow):"—"}<span style={{fontSize:10,color:S.muted,fontWeight:400}}> actuel</span>
+                </span>
+              </div>
             </div>
 
             {subjects.map(s=>{
               const curAvg = calcAvg(s.grades);
+              const cg = subjectClassGap(s.grades);
+              const classAvgS = subjectClassAvg(s.grades);
               const hasObj = s.obj!==null&&s.obj!==undefined;
-              const simAvg = hasObj?simAvgWithObj(subjects,s.id,s.obj):null;
-              const simDiff = simAvg!==null&&avg!==null?simAvg-avg:null;
-              const coefKey = `${s.id}`;
-              const simC = parseFloat(simCoef[coefKey])||1;
-              const needed = hasObj&&curAvg!==null?gradeNeeded(s.grades,s.obj,simC):null;
-              const needed2a = hasObj&&curAvg!==null?gradeNeeded(s.grades,s.obj,1):null;
+              const simGap = hasObj?simGapWithObj(subjects,s.id,s.obj):null;
+              const simDiff = simGap!==null&&gGapNow!==null?simGap-gGapNow:null;
+              const key = `${s.id}`;
+              const simC = parseFloat(simCoef[key])||1;
+              const typed = parseFloat(simClass[key]);
+              const testClass = !isNaN(typed) ? typed : classAvgS;
+              const needed = hasObj&&testClass!==null?gradeNeededGap(s.grades,s.obj,simC,testClass):null;
+              const col = curAvg===null?S.muted:scGap(cg?cg.gap:null,s.obj);
 
               return (
                 <div key={s.id} style={{background:S.surface,borderRadius:14,padding:14,marginBottom:12,border:`1px solid ${hasObj?s.color+"40":S.border}`}}>
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
+                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
                     <div>
                       <span style={{fontFamily:"Syne,sans-serif",fontSize:13,fontWeight:700}}>{s.name}</span>
                       <span style={{fontSize:10,color:S.muted,marginLeft:6}}>coef {s.coef}</span>
                     </div>
-                    <div style={{fontFamily:"Syne,sans-serif",fontSize:18,fontWeight:800,color:sc(curAvg,s.obj)}}>
+                    <div style={{fontFamily:"Syne,sans-serif",fontSize:18,fontWeight:800,color:col}}>
                       {curAvg!==null?curAvg.toFixed(2):"—"}<span style={{fontSize:11,color:S.muted,fontWeight:400}}>/20</span>
                     </div>
                   </div>
 
-                  <div style={{display:"flex",gap:8,alignItems:"center",marginBottom:hasObj?12:0}}>
+                  <div style={{fontSize:11,color:S.muted,marginBottom:10,lineHeight:1.6,textAlign:"left"}}>
+                    {cg?(
+                      <>📊 Moyenne de classe : <b style={{color:S.text}}>{classAvgS.toFixed(2)}</b> · ton écart : <b style={{color:gapColor(cg.gap),fontFamily:"Syne,sans-serif"}}>{fmtGap(cg.gap)} pt{Math.abs(cg.gap)>=2?"s":""}</b></>
+                    ):(
+                      <i>Pas encore de moyenne de classe : renseigne-la sur tes notes (onglet Matières).</i>
+                    )}
+                  </div>
+
+                  <div style={{display:"flex",gap:8,alignItems:"center",marginBottom:hasObj?12:0,flexWrap:"wrap"}}>
                     <span style={{fontSize:11,color:S.muted,flexShrink:0}}>Objectif :</span>
-                    <input type="number" min="0" max="20" step="0.5"
-                      placeholder="Ex: 14"
+                    <input type="number" min={-OBJ_MAX} max={OBJ_MAX} step="0.5"
+                      placeholder="Ex: 2"
                       value={hasObj?s.obj:""}
                       onChange={e=>setObj(s.id,e.target.value)}
                       style={{...inp(),width:80,textAlign:"center"}} />
-                    <span style={{fontSize:11,color:S.muted}}>/20</span>
+                    <span style={{fontSize:11,color:S.muted}}>pts au-dessus de la classe</span>
                     {hasObj&&(
                       <button onClick={()=>setObj(s.id,"")}
                         style={{background:"none",border:"none",color:S.muted,cursor:"pointer",fontSize:14,marginLeft:4}}>×</button>
@@ -1733,51 +1813,54 @@ export default function App() {
 
                   {hasObj&&(
                     <div style={{background:S.surface2,borderRadius:10,padding:12,marginTop:4}}>
-                      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
-                        <span style={{fontSize:11,color:S.muted}}>Moyenne générale si objectif atteint</span>
-                        <div style={{textAlign:"right"}}>
-                          <span style={{fontFamily:"Syne,sans-serif",fontSize:16,fontWeight:800,color:simAvg>=target?"#34D399":"#FBBF24"}}>{simAvg?.toFixed(2)}</span>
-                          <span style={{fontSize:11,color:S.muted}}>/20</span>
-                          {simDiff!==null&&(
-                            <span style={{fontSize:11,color:simDiff>=0?"#34D399":"#F87171",marginLeft:6}}>
-                              {simDiff>=0?`+${simDiff.toFixed(2)}`:`${simDiff.toFixed(2)}`}
+                      <div style={{fontSize:12,marginBottom:10,lineHeight:1.6,textAlign:"left"}}>
+                        {cg?(
+                          cg.gap>=s.obj
+                            ?<span style={{color:"#34D399"}}>✅ Objectif atteint ({fmtGap(cg.gap)} pour {fmtGap(s.obj)} visé)</span>
+                            :<span>Encore <b style={{color:"#FBBF24",fontFamily:"Syne,sans-serif"}}>{(s.obj-cg.gap).toFixed(1)} pt{s.obj-cg.gap>=2?"s":""}</b> à gagner sur la classe ({fmtGap(cg.gap)} → {fmtGap(s.obj)})</span>
+                        ):<span style={{color:S.muted,fontStyle:"italic"}}>Ajoute des notes avec la moyenne de classe pour suivre cet objectif.</span>}
+                      </div>
+
+                      {simGap!==null&&!(cg&&cg.gap>=s.obj)&&(
+                        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10,gap:8}}>
+                          <span style={{fontSize:11,color:S.muted,textAlign:"left"}}>Écart général si cet objectif est atteint</span>
+                          <div style={{textAlign:"right",flexShrink:0}}>
+                            <span style={{fontFamily:"Syne,sans-serif",fontSize:16,fontWeight:800,color:simGap>=target?"#34D399":"#FBBF24"}}>{fmtGap(simGap)}</span>
+                            {simDiff!==null&&(
+                              <span style={{fontSize:11,color:simDiff>=0?"#34D399":"#F87171",marginLeft:6}}>
+                                {simDiff>=0?`+${simDiff.toFixed(2)}`:`${simDiff.toFixed(2)}`}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      <div style={{fontSize:10,color:S.muted,letterSpacing:2,marginBottom:8,fontFamily:"Syne,sans-serif"}}>NOTE NÉCESSAIRE AU PROCHAIN DS</div>
+                      <div style={{background:S.bg,borderRadius:8,padding:"8px 10px"}}>
+                        <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+                          <span style={{fontSize:11,color:S.muted}}>coef</span>
+                          <input type="number" min="0.5" max="5" step="0.5"
+                            value={simCoef[key]||"1"}
+                            onChange={e=>setSimCoef(p=>({...p,[key]:e.target.value}))}
+                            style={{...inp(),width:60,textAlign:"center"}} />
+                          <span style={{fontSize:11,color:S.muted}}>moy. de classe attendue</span>
+                          <input type="number" min="0" max="20" step="0.5"
+                            placeholder={classAvgS!==null?classAvgS.toFixed(1):"ex: 10"}
+                            value={simClass[key]||""}
+                            onChange={e=>setSimClass(p=>({...p,[key]:e.target.value}))}
+                            style={{...inp(),width:70,textAlign:"center"}} />
+                        </div>
+                        <div style={{marginTop:8,textAlign:"left"}}>
+                          {needed!==null?(
+                            <span style={{fontFamily:"Syne,sans-serif",fontWeight:700,fontSize:14,
+                              color:needed>20?"#F87171":needed>16?"#FBBF24":"#34D399"}}>
+                              → {needed>20?"❌ Impossible sur un seul DS":needed<=0?"✅ N'importe quelle note suffit":`${needed.toFixed(1)}/20`}
                             </span>
+                          ):(
+                            <span style={{fontSize:11,color:S.muted,fontStyle:"italic"}}>Indique la moyenne de classe attendue pour calculer la note.</span>
                           )}
                         </div>
                       </div>
-
-                      {curAvg!==null&&(
-                        <>
-                          <div style={{fontSize:10,color:S.muted,letterSpacing:2,marginBottom:8,fontFamily:"Syne,sans-serif"}}>NOTES NÉCESSAIRES</div>
-                          {needed2a!==null&&(
-                            <div style={{marginBottom:8,background:S.bg,borderRadius:8,padding:"8px 10px"}}>
-                              <div style={{fontSize:11,color:S.muted,marginBottom:2}}>Avec 1 note coef 1 :</div>
-                              <span style={{fontFamily:"Syne,sans-serif",fontWeight:700,fontSize:14,
-                                color:needed2a>20?"#F87171":needed2a>16?"#FBBF24":"#34D399"}}>
-                                {needed2a>20?"❌ Impossible":needed2a<=0?"✅ Déjà atteint !":`${needed2a.toFixed(2)}/20`}
-                              </span>
-                            </div>
-                          )}
-                          <div style={{background:S.bg,borderRadius:8,padding:"8px 10px"}}>
-                            <div style={{fontSize:11,color:S.muted,marginBottom:6}}>Simuler avec 1 note de coef :</div>
-                            <div style={{display:"flex",gap:8,alignItems:"center"}}>
-                              <input type="number" min="0.5" max="5" step="0.5"
-                                value={simCoef[coefKey]||"1"}
-                                onChange={e=>setSimCoef(p=>({...p,[coefKey]:e.target.value}))}
-                                style={{...inp(),width:64,textAlign:"center"}} />
-                              <div style={{flex:1}}>
-                                {needed!==null&&(
-                                  <span style={{fontFamily:"Syne,sans-serif",fontWeight:700,fontSize:14,
-                                    color:needed>20?"#F87171":needed>16?"#FBBF24":"#34D399"}}>
-                                    → {needed>20?"❌ Impossible":needed<=0?"✅ Déjà atteint !":`${needed.toFixed(2)}/20`}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        </>
-                      )}
-                      {curAvg===null&&<div style={{fontSize:12,color:S.muted,fontStyle:"italic"}}>Ajoute des notes pour voir les simulations.</div>}
                     </div>
                   )}
                 </div>
@@ -2151,7 +2234,7 @@ export default function App() {
                               clôturé le {new Date(t.closed_at).toLocaleDateString("fr-FR")} · {sm.nGrades??0} note{(sm.nGrades??0)!==1?"s":""}
                             </div>
                           </div>
-                          <div style={{fontFamily:"Syne,sans-serif",fontWeight:800,fontSize:22,color:sm.avg!=null&&sm.target!=null?sc(sm.avg,sm.target):S.text}}>
+                          <div style={{fontFamily:"Syne,sans-serif",fontWeight:800,fontSize:22,color:sm.objMode==="gap"?scGap(sm.classGap,sm.target):(sm.avg!=null&&sm.target!=null?sc(sm.avg,sm.target):S.text)}}>
                             {sm.avg!=null?sm.avg.toFixed(2):"—"}<span style={{fontSize:11,color:S.muted,fontWeight:400}}>/20</span>
                           </div>
                         </div>
