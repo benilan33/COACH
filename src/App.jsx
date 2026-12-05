@@ -373,6 +373,34 @@ function whenLabel(dateStr, today) {
   return `dans ${d} j`;
 }
 
+// ======== Trimestres : clôture + archive ========
+// Chaque trimestre = une "saison". Clôturer = tout copier dans la table `trimesters`, puis repartir de zéro.
+// La ligne d'archive a 2 parties : `summary` (léger, chargé au démarrage) et `snapshot` (toutes les notes,
+// chargé uniquement quand tu cliques sur "Voir les notes") → c'est ça, "en veille".
+function shortYear(y) { return `${y.slice(2,4)}-${y.slice(7,9)}`; }            // "2026-2027" → "26-27"
+function trimLabel(number, year) { return `T${number} ${shortYear(year)}`; }    // → "T1 26-27"
+function schoolYearOf(dateStr) { const d = parseDate(dateStr); const s = d.m >= 8 ? d.y : d.y-1; return `${s}-${s+1}`; }
+function sortTrims(list) { return [...list].sort((a,b)=> a.school_year.localeCompare(b.school_year) || a.number-b.number); }
+// Trimestre en cours = celui qui suit le dernier archivé (aucun archivé → T1 de l'année scolaire actuelle)
+function currentTrimester(archived, today) {
+  const sorted = sortTrims(archived);
+  if (!sorted.length) return { number:1, school_year: schoolYearOf(today) };
+  const last = sorted[sorted.length-1];
+  if (last.number < 3) return { number:last.number+1, school_year:last.school_year };
+  const s = parseInt(last.school_year, 10) + 1;
+  return { number:1, school_year:`${s}-${s+1}` };
+}
+function levelIndexFor(xp) { let i = 0; LEVELS.forEach((l,k)=>{ if (xp>=l.xp) i=k; }); return i; }
+// Résumé léger d'un trimestre (ce qui reste chargé en permanence)
+function buildTrimSummary(subjects, target, season, xpTotal) {
+  const rows = subjects.map(s=>({ id:s.id, name:s.name, color:s.color, coef:s.coef, obj:s.obj ?? null, avg:calcAvg(s.grades), n:(s.grades||[]).length }));
+  const lv = LEVELS[levelIndexFor(xpTotal)];
+  return {
+    avg: genAvg(subjects), target, nGrades: rows.reduce((n,r)=>n+r.n,0), classGap: globalClassGap(subjects),
+    xp: season.xp, xpTotal, level: lv.title, levelEmoji: lv.emoji, subjects: rows,
+  };
+}
+
 export default function App() {
   const [subjects, setSubjects] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -458,12 +486,30 @@ export default function App() {
   const [openMistake, setOpenMistake] = useState(null);    // carte dépliée dans la liste
   const toastTimer = useRef(null);
 
+  // ---- Trimestres archivés ----
+  const [trimesters, setTrimesters] = useState([]);   // version légère (sans les notes détaillées)
+  const [trimError, setTrimError] = useState(false);  // table `trimesters` introuvable / inaccessible
+  const [trimPanel, setTrimPanel] = useState(false);  // panneau de confirmation de clôture ouvert ?
+  const [keepObj, setKeepObj] = useState(true);       // garder les objectifs par matière à la clôture
+  const [closing, setClosing] = useState(false);
+  const [trimMsg, setTrimMsg] = useState("");
+  const [openTrim, setOpenTrim] = useState(null);     // trimestre dont on regarde le détail
+  const [trimDetail, setTrimDetail] = useState({});   // { [id]: snapshot | "loading" | "error" } (vidé à la fermeture)
+
   // ---- Carnet d'erreurs : chargement séparé, pour qu'une table manquante ne casse pas le reste du site ----
   async function loadMistakes() {
     const { data, error } = await supabase.from('mistakes').select('*').order('id');
     if (error) { console.error('mistakes:', error); setCarnetError(true); return; }
     setCarnetError(false);
     setMistakes(data || []);
+  }
+
+  // ---- Trimestres : on charge SEULEMENT le résumé léger. La colonne `snapshot` (toutes les notes) reste en base, "en veille" ----
+  async function loadTrimesters() {
+    const { data, error } = await supabase.from('trimesters').select('id,school_year,number,label,closed_at,summary').order('id');
+    if (error) { console.error('trimesters:', error); setTrimError(true); return; }
+    setTrimError(false);
+    setTrimesters(sortTrims(data || []));
   }
 
   // ---- Chargement initial depuis Supabase ----
@@ -497,6 +543,7 @@ export default function App() {
       }
 
       await loadMistakes();
+      await loadTrimesters();
     } catch (err) {
       console.error('fetchAll:', err);
       failed = true;
@@ -775,12 +822,125 @@ export default function App() {
     if (error) console.error('deleteMistake:', error);
   }
 
+  // ---- Trimestres : clôture, annulation, détail ----
+  // Clôture : 1) on archive tout (summary léger + snapshot complet)  2) on vide les notes de chaque matière.
+  // Les matières elles-mêmes (id, nom, coef, couleur) ne sont ni supprimées ni recréées : le carnet d'erreurs reste lié.
+  async function closeTrimester() {
+    if (closing || trimError) return;
+    setClosing(true); setTrimMsg("");
+    // écritures différées en attente (ex. un nom ou un objectif modifié il y a < 600 ms) : on les envoie MAINTENANT et on les attend,
+    // pour qu'elles ne s'écrasent pas avec la remise à zéro plus bas
+    const pend = Object.values(pendingSub.current);
+    pendingSub.current = {};
+    pend.forEach(p => clearTimeout(p.timer));
+    await Promise.all(pend.map(p => supabase.from('subjects').update(p.patch).eq('id', p.id)));
+
+    const label = trimLabel(curTrim.number, curTrim.school_year);
+    const row = {
+      school_year: curTrim.school_year, number: curTrim.number, label,
+      summary: buildTrimSummary(subjects, target, badgeData, xpTotal),
+      snapshot: { target, subjects: subjects.map(s=>({ id:s.id, name:s.name, coef:s.coef, color:s.color, obj:s.obj ?? null, grades:s.grades||[] })) },
+    };
+    const { data: archived, error: e1 } = await supabase.from('trimesters').insert(row)
+      .select('id,school_year,number,label,closed_at,summary').single();
+    if (e1) {
+      console.error('closeTrimester archive:', e1);
+      setTrimMsg("⚠️ Archivage impossible : rien n'a été modifié (voir la console).");
+      setClosing(false); return;
+    }
+
+    const resetPatch = keepObj ? { grades: [] } : { grades: [], obj: null };
+    const results = await Promise.all(subjects.map(s => supabase.from('subjects').update(resetPatch).eq('id', s.id)));
+    const failed = results.find(r => r.error);
+    if (failed) {
+      console.error('closeTrimester reset:', failed.error);
+      // retour arrière : on remet les notes en place, puis on supprime l'archive (sinon elle serait en double au prochain essai)
+      const back = await Promise.all(subjects.map(s => supabase.from('subjects').update({ grades: s.grades||[], obj: s.obj ?? null }).eq('id', s.id)));
+      if (back.some(r => r.error)) {
+        setTrimMsg("⚠️ Échec partiel. Tes notes sont sauvegardées dans l'archive : onglet Trimestres → « Annuler la clôture ».");
+        setTrimesters(p => sortTrims([...p, archived]));
+      } else {
+        await supabase.from('trimesters').delete().eq('id', archived.id);
+        setTrimMsg("⚠️ La remise à zéro a échoué : tout est remis comme avant, rien n'est perdu.");
+      }
+      setClosing(false); return;
+    }
+
+    setSubjects(p => p.map(s => ({ ...s, ...resetPatch })));
+    setTrimesters(p => sortTrims([...p, archived]));
+    // les badges repartent de zéro : on aligne "déjà vu" pour que les nouveaux soient bien signalés "NOUVEAU"
+    const zeros = Object.fromEntries(badgeData.badges.map(b => [b.id, 0]));
+    seenRef.current = zeros; saveSeen(zeros); setSeenVersion(v => v+1);
+    setEditing(null); setEditDraft(null); setSelectedId(null);
+    setTrimPanel(false); setOpenTrim(null); setTrimDetail({});
+    const nxt = currentTrimester([...trimesters, archived], today);
+    setTrimMsg(`✅ ${label} archivé. Bienvenue en ${trimLabel(nxt.number, nxt.school_year)} !`);
+    setClosing(false);
+  }
+
+  // Annuler la clôture du DERNIER trimestre archivé (seulement tant qu'aucune note n'a été saisie depuis)
+  async function undoClose(t) {
+    if (!window.confirm(`Annuler la clôture du ${t.label} ? Ses notes reviennent dans « Matières ».`)) return;
+    setTrimMsg("");
+    const { data, error } = await supabase.from('trimesters').select('snapshot').eq('id', t.id).single();
+    if (error || !data?.snapshot?.subjects) {
+      console.error('undoClose read:', error);
+      setTrimMsg("⚠️ Impossible de relire l'archive : rien n'a été modifié.");
+      return;
+    }
+    const snap = data.snapshot.subjects;
+    const results = await Promise.all(snap.map(s =>
+      supabase.from('subjects').update({ grades: s.grades || [], obj: s.obj ?? null }).eq('id', s.id)));
+    if (results.some(r => r.error)) {
+      console.error('undoClose restore:', results.find(r => r.error).error);
+      setTrimMsg("⚠️ Restauration incomplète (voir la console). L'archive est conservée.");
+      return;
+    }
+    setSubjects(p => p.map(s => { const o = snap.find(x => x.id === s.id); return o ? { ...s, grades:o.grades||[], obj:o.obj ?? null } : s; }));
+    // si une matière a été supprimée depuis, on garde l'archive pour ne pas perdre ses notes
+    const missing = snap.filter(s => !subjects.some(x => x.id === s.id));
+    if (missing.length === 0) {
+      const { error: eDel } = await supabase.from('trimesters').delete().eq('id', t.id);
+      if (eDel) console.error('undoClose delete:', eDel);
+      else setTrimesters(p => p.filter(x => x.id !== t.id));
+    }
+    try { localStorage.removeItem(SEEN_KEY); } catch (e) { /* tant pis */ }
+    seenRef.current = null; setSeenVersion(v => v+1);   // pas de "NOUVEAU" sur des badges simplement restaurés
+    setOpenTrim(null); setTrimDetail({});
+    setTrimMsg(missing.length===0
+      ? `↩️ ${t.label} restauré : tes notes sont de retour.`
+      : `↩️ ${t.label} restauré, sauf ${missing.map(s=>s.name).join(", ")} (matière supprimée). L'archive est conservée.`);
+  }
+
+  // Détail d'un trimestre : on va chercher le `snapshot` à la demande, et on le libère quand on referme
+  async function toggleTrimDetail(id) {
+    if (openTrim === id) {
+      setOpenTrim(null);
+      setTrimDetail(d => { const n = {...d}; delete n[id]; return n; });
+      return;
+    }
+    setOpenTrim(id);
+    setTrimDetail(d => ({...d, [id]:"loading"}));
+    const { data, error } = await supabase.from('trimesters').select('snapshot').eq('id', id).single();
+    if (error || !data) { console.error('trimDetail:', error); setTrimDetail(d => ({...d, [id]:"error"})); return; }
+    setTrimDetail(d => ({...d, [id]:data.snapshot}));
+  }
+
   const evoData = useMemo(()=>{
-    if(evoSubject==="global") return buildEvolutionData(subjects, granularity);
-    const sub = subjects.find(s=>s.id===parseInt(evoSubject));
-    if(!sub) return [];
-    return buildEvolutionData([sub], granularity);
-  }, [subjects, granularity, evoSubject]);
+    let cur;
+    if (evoSubject==="global") cur = buildEvolutionData(subjects, granularity);
+    else {
+      const sub = subjects.find(s=>s.id===parseInt(evoSubject));
+      cur = sub ? buildEvolutionData([sub], granularity) : [];
+    }
+    if (granularity!=="trimestre") return cur;
+    // vue par trimestre : on ajoute en tête la moyenne finale de chaque trimestre archivé
+    const past = trimesters.map(t=>{
+      const a = evoSubject==="global" ? t.summary?.avg : t.summary?.subjects?.find(s=>String(s.id)===evoSubject)?.avg;
+      return (a==null || isNaN(a)) ? null : { label:t.label, avg:parseFloat(a.toFixed(2)) };
+    }).filter(Boolean);
+    return [...past, ...cur];
+  }, [subjects, granularity, evoSubject, trimesters]);
 
   // ---- Badges : tout est recalculé depuis les notes ; seul "ce que tu as déjà vu" est gardé dans le navigateur ----
   const badgeData = useMemo(()=>computeBadges(subjects, target), [subjects, target]);
@@ -816,6 +976,11 @@ export default function App() {
   const nextDue = activeMistakes.filter(m=>m.next_review>today).map(m=>m.next_review).sort()[0] || null;
   const session = sessionRaw.day === today ? sessionRaw : { ok:0, ko:0 }; // le bilan d'hier ne s'affiche plus
 
+  // ---- Trimestre en cours + XP cumulé (les badges repartent de zéro, mais le NIVEAU ne retombe pas) ----
+  const curTrim = currentTrimester(trimesters, today);
+  const xpArchived = trimesters.reduce((n,t)=>n+(t.summary?.xp||0),0);
+  const xpTotal = badgeData.xp + xpArchived;
+
   const TABS=[["dashboard","📊"],["carnet","🧠"],["subjects","📚"],["plan","🎯"],["evolution","📈"],["badges","🏅"],["perso","📁"]];
   const TAB_LABELS={"dashboard":"Dashboard","carnet":"Carnet","subjects":"Matières","plan":"Plan","evolution":"Évolution","badges":"Badges","perso":"Perso"};
 
@@ -841,7 +1006,7 @@ export default function App() {
       {/* Le header défile normalement (plus de sticky) : seule la barre d'onglets reste collée en haut */}
       <div style={{background:"linear-gradient(160deg,#16152A 0%,#0C0C10 100%)",borderBottom:`1px solid ${S.border}`,padding:"28px 20px 20px",textAlign:"center"}}>
         <div style={{fontSize:11,color:S.accent,letterSpacing:4,marginBottom:10,fontFamily:"Syne,sans-serif",fontWeight:700}}>
-          TERMINALE — ANNÉE 2026-2027
+          TERMINALE — ANNÉE {curTrim.school_year} · T{curTrim.number}
         </div>
         <div style={{fontFamily:"Syne,sans-serif",fontWeight:800,fontSize:72,lineHeight:1,color:avgColor,transition:"color 0.4s",letterSpacing:-2}}>
           {avg!==null?avg.toFixed(2):"—"}
@@ -1651,6 +1816,11 @@ export default function App() {
               ))}
             </div>
 
+            {trimesters.length>0&&granularity!=="trimestre"&&(
+              <div style={{fontSize:10,color:S.muted,marginBottom:10,lineHeight:1.6}}>
+                💡 Les trimestres clôturés apparaissent dans la vue « trimestre ».
+              </div>
+            )}
             <div style={{background:S.surface,borderRadius:16,padding:16,border:`1px solid ${S.border}`}}>
               {evoData.length===0?(
                 <div style={{textAlign:"center",padding:"30px 0",color:S.muted,fontSize:12,fontStyle:"italic"}}>
@@ -1675,7 +1845,10 @@ export default function App() {
 
         {/* BADGES */}
         {tab==="badges"&&(()=>{
-          const { badges, xp, levelIdx, unlockedTiers, totalTiers, trends } = badgeData;
+          const { badges, unlockedTiers, totalTiers, trends } = badgeData;
+          // les badges repartent de zéro à chaque trimestre, mais l'XP s'additionne : le niveau ne retombe jamais
+          const xp = xpTotal;
+          const levelIdx = levelIndexFor(xpTotal);
           const lv = LEVELS[levelIdx];
           const nextLv = LEVELS[levelIdx+1];
           const star = trends.length>0 && trends[0].delta>0 ? trends[0] : null;
@@ -1688,6 +1861,9 @@ export default function App() {
                 <div style={{fontSize:46,lineHeight:1,marginBottom:8}}>{lv.emoji}</div>
                 <div style={{fontFamily:"Syne,sans-serif",fontWeight:800,fontSize:18}}>{lv.title}</div>
                 <div style={{fontSize:11,color:S.muted,marginTop:4}}>{xp} XP · {unlockedTiers}/{totalTiers} paliers débloqués</div>
+                <div style={{fontSize:10,color:S.muted,marginTop:3}}>
+                  Saison {trimLabel(curTrim.number, curTrim.school_year)} : badges remis à zéro à chaque trimestre{xpArchived>0?` · dont ${xpArchived} XP des trimestres passés`:""}
+                </div>
                 {nextLv?(
                   <div style={{margin:"12px auto 0",maxWidth:300}}>
                     <div style={{background:S.surface2,borderRadius:4,height:6,overflow:"hidden"}}>
@@ -1792,9 +1968,9 @@ export default function App() {
           <div>
             {/* Sous-onglets */}
             <div style={{display:"flex",gap:8,marginBottom:20,flexWrap:"wrap"}}>
-              {[["dossiers","📁","Dossiers"],["emploi","🗓️","Emploi du temps"],["taches","✅","Tâches"]].map(([key,icon,label])=>(
+              {[["dossiers","📁","Dossiers"],["emploi","🗓️","Emploi du temps"],["taches","✅","Tâches"],["trimestres","📦","Trimestres"]].map(([key,icon,label])=>(
                 <button key={key} onClick={()=>setPersoTab(key)} style={{
-                  flex:"1 1 100px",background:persoTab===key?S.accent:S.surface,
+                  flex:"1 1 70px",background:persoTab===key?S.accent:S.surface,
                   border:`1px solid ${persoTab===key?S.accent:S.border}`,
                   color:persoTab===key?"#fff":S.muted,borderRadius:10,padding:"10px 8px",
                   fontSize:11,cursor:"pointer",fontFamily:"Syne,sans-serif",fontWeight:700,
@@ -1881,6 +2057,159 @@ export default function App() {
                 ))}
               </div>
             )}
+
+            {/* TRIMESTRES */}
+            {persoTab==="trimestres"&&(()=>{
+              const label = {fontSize:10,color:S.muted,letterSpacing:3,marginBottom:10,fontFamily:"Syne,sans-serif"};
+              const btn = {borderRadius:10,padding:"10px 14px",fontSize:12,cursor:"pointer",fontFamily:"Syne,sans-serif",fontWeight:700};
+              const muted = {fontSize:11,color:S.muted};
+              if (trimError) {
+                return (
+                  <div style={{background:"#F8717118",border:"1px solid #F8717160",borderRadius:12,padding:12,fontSize:12,lineHeight:1.6,textAlign:"left"}}>
+                    <div style={{fontFamily:"Syne,sans-serif",fontWeight:700,color:"#F87171",marginBottom:4}}>⚠️ Table « trimesters » introuvable</div>
+                    <div style={{color:S.muted}}>
+                      Elle n'est pas encore créée dans Supabase (ou le projet est en pause). Va dans Supabase → SQL Editor, colle le SQL des trimestres, clique « Run », puis réessaie.
+                    </div>
+                    <button onClick={loadTrimesters}
+                      style={{marginTop:8,background:S.accent,border:"none",color:"#fff",borderRadius:8,padding:"6px 14px",fontSize:12,cursor:"pointer",fontFamily:"Syne,sans-serif",fontWeight:700}}>
+                      Réessayer
+                    </button>
+                  </div>
+                );
+              }
+              const nNotes = subjects.reduce((n,s)=>n+(s.grades||[]).length,0);
+              const curLabel = trimLabel(curTrim.number, curTrim.school_year);
+              const nextT = currentTrimester([...trimesters, curTrim], today);
+              const nextLabel = trimLabel(nextT.number, nextT.school_year);
+              const lastId = trimesters.length ? trimesters[trimesters.length-1].id : null;
+              return (
+                <div>
+                  {trimMsg&&(
+                    <div style={{background:S.surface2,border:`1px solid ${S.border}`,borderRadius:10,padding:"10px 12px",fontSize:12,lineHeight:1.6,marginBottom:14,textAlign:"left"}}>{trimMsg}</div>
+                  )}
+
+                  <div style={label}>TRIMESTRE EN COURS</div>
+                  <div style={{background:S.surface,borderRadius:14,padding:14,border:`1px solid ${S.accent}50`,marginBottom:20}}>
+                    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8}}>
+                      <div style={{textAlign:"left"}}>
+                        <div style={{fontFamily:"Syne,sans-serif",fontWeight:800,fontSize:18}}>{curLabel}</div>
+                        <div style={{...muted,marginTop:2}}>{nNotes} note{nNotes!==1?"s":""} · {subjects.length} matière{subjects.length!==1?"s":""}</div>
+                      </div>
+                      <div style={{fontFamily:"Syne,sans-serif",fontWeight:800,fontSize:24,color:avgColor}}>
+                        {avg!==null?avg.toFixed(2):"—"}<span style={{fontSize:12,color:S.muted,fontWeight:400}}>/20</span>
+                      </div>
+                    </div>
+
+                    {!trimPanel?(
+                      <>
+                        <button disabled={nNotes===0} onClick={()=>{setTrimPanel(true);setTrimMsg("");}}
+                          style={{...btn,width:"100%",marginTop:12,background:S.accent,border:"none",color:"#fff",opacity:nNotes===0?0.4:1,cursor:nNotes===0?"default":"pointer"}}>
+                          📦 Clôturer {curLabel} et passer à {nextLabel}
+                        </button>
+                        {nNotes===0&&<div style={{...muted,marginTop:8,fontStyle:"italic"}}>Aucune note à archiver pour l'instant.</div>}
+                      </>
+                    ):(
+                      <div style={{marginTop:12,background:S.surface2,borderRadius:12,padding:12,fontSize:12,lineHeight:1.7,textAlign:"left"}}>
+                        <div style={{fontFamily:"Syne,sans-serif",fontWeight:700,marginBottom:6}}>Ce qui va se passer</div>
+                        <div>📦 <b>Archivé</b> dans « {curLabel} » : {nNotes} note{nNotes!==1?"s":""}, moyennes, objectifs, niveau.</div>
+                        <div>🧹 <b>Remis à zéro</b> : les notes de toutes les matières, et les badges (nouvelle saison).</div>
+                        <div>🔒 <b>Conservé</b> : matières, coefs, couleurs, carnet d'erreurs, dossiers, tâches, niveau (XP cumulé).</div>
+                        <label style={{display:"flex",gap:8,alignItems:"center",marginTop:10,cursor:"pointer"}}>
+                          <input type="checkbox" checked={keepObj} onChange={e=>setKeepObj(e.target.checked)} />
+                          Garder mes objectifs par matière
+                        </label>
+                        <div style={{...muted,marginTop:8}}>Tu pourras annuler tant que tu n'as pas saisi de note en {nextLabel}.</div>
+                        <div style={{display:"flex",gap:8,marginTop:12}}>
+                          <button onClick={()=>setTrimPanel(false)} disabled={closing}
+                            style={{...btn,flex:1,background:"none",border:`1px solid ${S.border}`,color:S.muted}}>Annuler</button>
+                          <button onClick={closeTrimester} disabled={closing}
+                            style={{...btn,flex:2,background:S.accent,border:"none",color:"#fff",opacity:closing?0.6:1}}>
+                            {closing?"Archivage…":`Confirmer : passer à ${nextLabel}`}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div style={label}>ARCHIVES (EN VEILLE)</div>
+                  {trimesters.length===0&&(
+                    <div style={{textAlign:"center",padding:"20px",color:S.muted,fontSize:12,fontStyle:"italic",lineHeight:1.7}}>
+                      Aucun trimestre archivé. Quand tu clôtures un trimestre, il apparaît ici : ses notes ne sont plus chargées tant que tu ne les ouvres pas.
+                    </div>
+                  )}
+                  {[...trimesters].reverse().map(t=>{
+                    const sm = t.summary || {};
+                    const open = openTrim===t.id;
+                    const det = trimDetail[t.id];
+                    const rows = (sm.subjects||[]).filter(r=>r.avg!=null);
+                    return (
+                      <div key={t.id} style={{background:S.surface,borderRadius:14,padding:14,marginBottom:12,border:`1px solid ${S.border}`}}>
+                        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8}}>
+                          <div style={{textAlign:"left"}}>
+                            <div style={{fontFamily:"Syne,sans-serif",fontWeight:800,fontSize:16}}>📦 {t.label}</div>
+                            <div style={{...muted,marginTop:2}}>
+                              clôturé le {new Date(t.closed_at).toLocaleDateString("fr-FR")} · {sm.nGrades??0} note{(sm.nGrades??0)!==1?"s":""}
+                            </div>
+                          </div>
+                          <div style={{fontFamily:"Syne,sans-serif",fontWeight:800,fontSize:22,color:sm.avg!=null&&sm.target!=null?sc(sm.avg,sm.target):S.text}}>
+                            {sm.avg!=null?sm.avg.toFixed(2):"—"}<span style={{fontSize:11,color:S.muted,fontWeight:400}}>/20</span>
+                          </div>
+                        </div>
+                        <div style={{...muted,marginTop:8,textAlign:"left"}}>
+                          {sm.levelEmoji} {sm.level} · +{sm.xp??0} XP ce trimestre
+                          {sm.classGap!=null?` · ${fmtGap(sm.classGap)} vs classe`:""}
+                        </div>
+                        {rows.length>0&&(
+                          <div style={{marginTop:8,paddingTop:8,borderTop:`1px solid ${S.border}`}}>
+                            {rows.map(r=>(
+                              <div key={r.id} style={{display:"flex",justifyContent:"space-between",gap:8,fontSize:11,padding:"2px 0"}}>
+                                <span style={{color:r.color,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r.name}</span>
+                                <span style={{fontFamily:"Syne,sans-serif",fontWeight:700,flexShrink:0}}>{r.avg.toFixed(2)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
+                          <button onClick={()=>toggleTrimDetail(t.id)}
+                            style={{...btn,padding:"7px 12px",fontSize:11,background:S.surface2,border:`1px solid ${S.border}`,color:S.text}}>
+                            {open?"Masquer les notes":"👁️ Voir les notes"}
+                          </button>
+                          {t.id===lastId&&nNotes===0&&(
+                            <button onClick={()=>undoClose(t)}
+                              style={{...btn,padding:"7px 12px",fontSize:11,background:"none",border:`1px solid ${S.border}`,color:S.muted}}>↩️ Annuler la clôture</button>
+                          )}
+                        </div>
+                        {open&&(
+                          <div style={{marginTop:12,textAlign:"left"}}>
+                            {det==="loading"&&<div style={{...muted,fontStyle:"italic"}}>Chargement…</div>}
+                            {det==="error"&&<div style={{fontSize:12,color:"#F87171"}}>⚠️ Impossible de charger le détail (voir la console).</div>}
+                            {det&&det!=="loading"&&det!=="error"&&(det.subjects||[]).map(s=>(
+                              <div key={s.id} style={{marginBottom:10}}>
+                                <div style={{fontSize:12,fontWeight:700,fontFamily:"Syne,sans-serif",color:s.color}}>
+                                  {s.name} <span style={{...muted,fontWeight:400}}>coef {s.coef}{s.obj!=null?` · objectif ${s.obj}`:""}</span>
+                                </div>
+                                {(s.grades||[]).length===0?(
+                                  <div style={{...muted,fontStyle:"italic"}}>Aucune note</div>
+                                ):(s.grades||[]).map((g,i)=>(
+                                  <div key={i} style={muted}>
+                                    {g.v}/20 · coef {g.w}{g.label?` · ${g.label}`:""}{g.date?` · ${g.date}`:""}{g.classAvg!=null?` · classe ${g.classAvg}`:""}
+                                  </div>
+                                ))}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {trimesters.length>0&&nNotes>0&&(
+                    <div style={{...muted,textAlign:"center",lineHeight:1.6}}>
+                      « Annuler la clôture » n'apparaît que tant que le trimestre en cours est vide.
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* EMPLOI DU TEMPS */}
             {persoTab==="emploi"&&(
